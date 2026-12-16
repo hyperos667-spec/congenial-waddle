@@ -1,36 +1,276 @@
-# This is a basic workflow to help you get started with Actions
+# Tekken 6 (PPSSPP mandiri) - bangun APK lewat GitHub Actions.
+# Cara pakai: tab Actions > "Build Tekken 6 APK" > Run workflow.
+# Hasil: tab Releases (file .apk langsung) atau Artifacts di halaman run.
+# Sumber: https://github.com/hrydgard/ppsspp (GPLv2+). Tidak ada file game di dalamnya.
+name: Build Tekken 6 APK
 
-name: CI
-
-# Controls when the workflow will run
 on:
-  # Triggers the workflow on push or pull request events but only for the "main" branch
-  push:
-    branches: [ "main" ]
-  pull_request:
-    branches: [ "main" ]
-
-  # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      ppsspp_ref:
+        description: "Versi PPSSPP (tag resmi). Jika gagal, coba v1.20.4"
+        type: string
+        default: "v2.0"
+      abis:
+        description: "Arsitektur CPU (default cocok untuk semua HP)"
+        type: choice
+        default: "arm64-v8a,armeabi-v7a"
+        options:
+          - "arm64-v8a,armeabi-v7a"
+          - "arm64-v8a"
+      app_name:
+        description: "Nama aplikasi di layar HP"
+        type: string
+        default: "Tekken 6"
+      app_id:
+        description: "ID aplikasi (harus beda dari PPSSPP asli)"
+        type: string
+        default: "id.peluncur.tekken6.native"
 
-# A workflow run is made up of one or more jobs that can run sequentially or in parallel
+permissions:
+  contents: write # untuk membuat Release
+
 jobs:
-  # This workflow contains a single job called "build"
-  build:
-    # The type of runner that the job will run on
+  apk:
+    name: Build APK
     runs-on: ubuntu-latest
-
-    # Steps represent a sequence of tasks that will be executed as part of the job
+    timeout-minutes: 240
     steps:
-      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
-      - uses: actions/checkout@v4
-
-      # Runs a single command using the runners shell
-      - name: Run a one-line script
-        run: echo Hello, world!
-
-      # Runs a set of commands using the runners shell
-      - name: Run a multi-line script
+      - name: Bebaskan ruang disk
         run: |
-          echo Add other actions to build,
-          echo test, and deploy your project.
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Ambil source PPSSPP resmi
+        uses: actions/checkout@v7
+        with:
+          repository: hrydgard/ppsspp
+          ref: ${{ inputs.ppsspp_ref }}
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Pasang JDK 17
+        uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Terapkan nama, ID, dan ikon Tekken 6
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          APP_ID: ${{ inputs.app_id }}
+          ABIS: ${{ inputs.abis }}
+        run: |
+          python3 - <<'PY'
+          import base64, os, pathlib, re, sys
+
+          APP_NAME = os.environ["APP_NAME"].strip()
+          APP_ID = os.environ["APP_ID"].strip()
+          ABIS = [a.strip() for a in os.environ["ABIS"].split(",") if a.strip()]
+
+          # --- validasi input supaya build tidak rusak ---
+          if not re.fullmatch(r"[\w .:+-]{1,30}", APP_NAME):
+              sys.exit("ERROR: app_name tidak valid (huruf/angka/spasi, maks 30 karakter).")
+          if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+", APP_ID):
+              sys.exit("ERROR: app_id tidak valid. Contoh: id.peluncur.tekken6.native")
+          if APP_ID.startswith("org.ppsspp."):
+              sys.exit("ERROR: app_id tidak boleh diawali org.ppsspp. (bentrok dengan PPSSPP asli).")
+          if not ABIS or not set(ABIS) <= {"arm64-v8a", "armeabi-v7a", "x86_64"}:
+              sys.exit("ERROR: abis tidak valid: " + repr(ABIS))
+
+
+          def patch(path, old, new, minimum):
+              p = pathlib.Path(path)
+              text = p.read_text(encoding="utf-8")
+              n = text.count(old)
+              if n < minimum:
+                  sys.exit("ERROR: teks yang dicari tidak ada di %s: %r\n"
+                           "Versi PPSSPP ini berbeda dari yang dikenal skrip. Coba tag v2.0 atau v1.20.4." % (path, old))
+              p.write_text(text.replace(old, new), encoding="utf-8")
+              print("OK  %s: %d penggantian" % (path, n))
+
+
+          # --- 1) ID aplikasi, ABI, dan nama ---
+          gradle = "android/build.gradle.kts"
+          patch(gradle, 'applicationId = "org.ppsspp.ppsspp"', 'applicationId = "%s"' % APP_ID, 2)
+          abi_old = 'abiFilters.addAll(listOf("armeabi-v7a", "arm64-v8a", "x86_64"))'
+          abi_new = "abiFilters.addAll(listOf(" + ", ".join('"%s"' % a for a in ABIS) + "))"
+          patch(gradle, abi_old, abi_new, 1)
+          patch("android/res/values/strings.xml",
+                '<string name="app_name">PPSSPP</string>',
+                '<string name="app_name">%s</string>' % APP_NAME, 1)
+
+          # --- 2) Ikon Tekken 6 (PNG palet kecil, disematkan base64) ---
+          LEGACY = """
+          iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAMAAABlApw1AAAAkFBMVEXzpWvuupNWWGLicCDq3M6y
+          WR15e4LvwZt3Oxt/gIWccFI+QE1CPkefnqAWGiv9eRnw7eUAAAD+gRv39/EyJivOZR1QMSerVyC5
+          XB5HLSiMSiJlOiV4QiTq49nnbhghHiseIjNxcnmnpqc1OUf8hi7LycWbUSG4t7bZ1tGKiYyWlphF
+          R1T6mE/1y6j007ZlZ3C3ebi2AAAAMHRSTlP//////////////////////wD/////////////////
+          ///////////////////////o9Tt9AAAJ6ElEQVR42u2da3viuA6A06WX3T3nONTYzhXolELb6Uz7
+          ///doZCLLctO4oQY77P+CIXqxZIsybITPfYYxNPoI1t0pbL3poiuW/puhuj6xbcjRCGIb0OIwhDf
+          jBCFIr4JIQpIfpQgCkh8FCEKS36dIApMfo0gCk1+SBAFJz8giMKTXyWIApRfIYhClF8miIKUXyKI
+          wpS/JfjHABASKEEUqvw1wT8EgJBgCTwB7O5/qONpFMD8P977Sh23zHUK/ACw9VIZqy8yBmD+Cbhf
+          qfK/uVuBH4BXAPA8CmB++f9Q5V8u/+PuiLwAPIMJ2JOwAHZvAODHKID5J+ADaNBqN2Ixi65Ag16f
+          wgLQJuCDeALInJZP8gUmYM18AfCYJ2U2+GPQhN9HBXSR+2dFHMeUxpukZN4mgJARAAcanwalg2bh
+          JwC4IZ4Atpu4GnzQIgBN+A9fAEUtPy3HTMCe+AJIKg2KN0OUmD0AgJ++AFjcjMxdg1brnS+AnLYE
+          hbsGPRNPAFseSyPvPQHL1RSp2AQABZUBaNLTDrRMgPkCWCgAMeX9JIGp2M3WE0AWg0FjYTYXngu2
+          xSZgtSCeABIaa8NIwOmRjye5IO8AYM09AbAYG6X1jyndsDXQoMjXDByaCchkd5obg74TwR2spqyp
+          pxloJoCmyoJAD9hflw0ATMV+x54AWpm/9T6X3anNXv6GPvRX7EeF2gngcFHGCHj19uYGTMBn7EmF
+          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
+          4YCTFQAAAABJRU5ErkJggg==
+          """
+          FG = """
+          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
+          TkSuQmCC
+          """
+          BG = "#161A2C"
+
+          res = pathlib.Path("android/normal/res")
+          for d in res.glob("mipmap-*dpi"):          # mdpi..xxxhdpi (adaptive-v26 tidak ikut terhapus)
+              for f in d.glob("ic_launcher*.png"):
+                  f.unlink()
+          big = res / "mipmap-xxxhdpi"
+          big.mkdir(parents=True, exist_ok=True)
+          legacy = base64.b64decode(LEGACY)
+          (big / "ic_launcher.png").write_bytes(legacy)
+          (big / "ic_launcher_round.png").write_bytes(legacy)
+          (big / "ic_launcher_foreground.png").write_bytes(base64.b64decode(FG))
+          (res / "values" / "ic_launcher_background.xml").write_text(
+              '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n'
+              '    <color name="ic_launcher_background">%s</color>\n</resources>\n' % BG,
+              encoding="utf-8")
+          print("OK  ikon Tekken 6 dipasang")
+          print("SELESAI: %s | %s | %s" % (APP_NAME, APP_ID, ",".join(ABIS)))
+          PY
+
+      - name: Build APK (varian Optimized)
+        run: ./gradlew assembleNormalOptimized --stacktrace
+
+      - name: Kumpulkan APK
+        env:
+          REF: ${{ inputs.ppsspp_ref }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          APK=$(find android/build -path '*outputs/apk*' -name '*.apk' | sort | head -n 1)
+          if [ -z "$APK" ]; then
+            echo "APK tidak ditemukan. Daftar file APK:"
+            find android/build -name '*.apk' || true
+            exit 1
+          fi
+          VER=$(cat android/versionname.txt 2>/dev/null || echo "$REF")
+          VER=$(printf '%s' "$VER" | tr -c 'A-Za-z0-9._-' '_')
+          OUT="out/Tekken6-PPSSPP-${VER}.apk"
+          cp "$APK" "$OUT"
+          ls -lh out
+          {
+            echo "### APK siap"
+            echo "File: \`$(basename "$OUT")\` ($(du -h "$OUT" | cut -f1))"
+            echo "Unduh dari tab **Releases**, atau dari **Artifacts** di bawah halaman ini."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Unggah artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: Tekken6-APK
+          path: out/*.apk
+          if-no-files-found: error
+
+      - name: Buat Release (unduh .apk langsung)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ppsspp_ref }}
+          RUN_NO: ${{ github.run_number }}
+        run: |
+          gh release create "tekken6-${RUN_NO}" out/*.apk \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Tekken 6 (PPSSPP ${REF}) #${RUN_NO}" \
+            --notes "APK Tekken 6 berbasis PPSSPP ${REF}: JIT (dynamic recompiler) dan kontrol layar sentuh bawaan. Pasang, lalu pilih folder game milikmu."
